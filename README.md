@@ -42,7 +42,7 @@ docker compose up -d --no-build
 
 ### 首次登录
 
-默认开启上游全部 16 个平台（`STORES=steam,epic,prime,gog,microsoft,ubisoft,aliexpress,legacy,fab,unity,nintendo,itchio,fanatical,indiegala,alienware,msrewards`）。
+默认开启 15 个平台（`STORES=steam,epic,prime,gog,microsoft,ubisoft,aliexpress,legacy,fab,unity,nintendo,fanatical,indiegala,alienware,msrewards`）；itch.io 被墙（DNS 污染 + IP 不通）所以去掉了。
 
 浏览器打开 <http://localhost:7080/?autoconnect=true>，在容器里的 Chromium 里挨个登录你要用的平台；登录态保存在 `fgc_data` 卷里，之后不用再登。没登录的平台会在 VNC 里等你 `VNC_LOGIN_TIMEOUT` 秒后跳过本轮，不会影响已登录的平台。想只跑某几个平台，把 `STORES` 改成对应列表（例如 `STORES=epic,steam,gog`）即可。
 
@@ -71,7 +71,7 @@ Chants of Sennaar (Android) → not available in your region on Epic, skipping
 
 ```
 FGC_TAG=dev            # dev = v1.20d 预发布；latest = 上游稳定版 v1.18
-STORES=steam,epic,prime,gog,microsoft,ubisoft,aliexpress,legacy,fab,unity,nintendo,itchio,fanatical,indiegala,alienware,msrewards   # 全部平台；删掉不用的即可
+STORES=steam,epic,prime,gog,microsoft,ubisoft,aliexpress,legacy,fab,unity,nintendo,fanatical,indiegala,alienware,msrewards   # 全部平台；删掉不用的即可
 SCHEDULER_HOURS=0
 SCHEDULER_FIXED_TIMES=09:05,21:05
 TZ=Asia/Shanghai

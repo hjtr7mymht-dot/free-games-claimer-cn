@@ -17,7 +17,8 @@ services:
       - 119.29.29.29
     ports:
       # v1.19 起容器内 noVNC 也监听 NOVNC_PORT，映射两端保持一致（v1.18 及更早只认 7080）
-      - "${NOVNC_PORT:-7080}:${NOVNC_PORT:-7080}"
+      # 只绑本机回环：noVNC 没密码，不能暴露给同一局域网/Tailscale 的其他机器
+      - "127.0.0.1:${NOVNC_PORT:-7080}:${NOVNC_PORT:-7080}"
     volumes:
       - fgc_data:/fgc/data                        # 登录态 + fgc.db，别删
       - ./src/stores:/fgc/src/stores:ro           # 本地补丁（Cloudflare 等待），版本绑定见 README
