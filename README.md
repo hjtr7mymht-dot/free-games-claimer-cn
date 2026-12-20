@@ -95,7 +95,7 @@ VNC_LOGIN_TIMEOUT=1200
 
 **别删 `fgc_data` 卷** — 登录态和浏览器 profile 在里面，新 profile 更容易被 Cloudflare 盯上。
 
-**dev 镜像拉不动** — 国内 ghcr 的 blob 走 GitHub 的签名链接经常卡死；`ghcr.nju.edu.cn` 不支持 Range。用 `scripts/pull-ghcr-via-mirror.py` 走 `ghcr.dockerproxy.net` 分块下载成 tar 再 `docker load`（`TAG` 常量按需改）。
+**dev 镜像拉不动** — 直连 `docker pull ghcr.io/p-adamiec/free-games-claimer-remaster:dev` 放它自己跑，实测 5 分钟左右能下完（2026-12-20）。实在卡死再用 `scripts/pull-ghcr-via-mirror.py`：走 `ghcr.dockerproxy.net`，镜像支持 Range 就分块、不支持就整包下载，最后打成 tar 再 `docker load`。
 
 ## 目录结构
 

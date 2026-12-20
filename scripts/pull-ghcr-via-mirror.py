@@ -63,11 +63,36 @@ def get_chunk(digest, start, end, dest):
     raise RuntimeError(f"chunk failed {digest} {start}-{end}")
 
 
+def supports_range(digest):
+    """True when the mirror honours Range (206). ghcr.dockerproxy.net stopped doing so (200) — fall back to whole-blob."""
+    try:
+        r = fetch(f"{MIRROR}/blobs/{digest}", {"Range": "bytes=0-0"}, timeout=60)
+        return r.status == 206
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def download_whole(digest, size):
+    dest = blob_path(digest)
+    if os.path.exists(dest) and os.path.getsize(dest) == size:
+        return dest
+    tmp = dest + ".part"
+    r = fetch(f"{MIRROR}/blobs/{digest}", timeout=300)
+    with open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f, 1 << 20)
+    os.replace(tmp, dest)
+    print(f"got {digest[:19]} {size/1e6:.1f}MB (whole)", flush=True)
+    return dest
+
+
 def download(digest, size):
     dest = blob_path(digest)
     if os.path.exists(dest) and os.path.getsize(dest) == size:
         print(f"cached {digest[:19]} {size/1e6:.1f}MB", flush=True)
         return dest
+    if not supports_range(digest):
+        print(f"mirror ignores Range for {digest[:19]}, downloading whole blob", flush=True)
+        return download_whole(digest, size)
     tmpdir = dest + ".chunks"
     os.makedirs(tmpdir, exist_ok=True)
     ranges = [(s, min(s + CHUNK - 1, size - 1)) for s in range(0, size, CHUNK)]
