@@ -10,6 +10,11 @@ services:
     tty: true
     stdin_open: true
     # 注：镜像的 entrypoint 已经 exec 了 tini，这里不要再加 init: true（会双 tini 并告警）
+    # 校园网/运营商 DNS 会把 store.steampowered.com 解析到连不上的 Akamai IP（实测 2.22.114.151），
+    # 容器内固定走阿里/腾讯公共 DNS（不动 host 系统 DNS）
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
     ports:
       # v1.19 起容器内 noVNC 也监听 NOVNC_PORT，映射两端保持一致（v1.18 及更早只认 7080）
       - "${NOVNC_PORT:-7080}:${NOVNC_PORT:-7080}"

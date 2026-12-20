@@ -93,6 +93,8 @@ VNC_LOGIN_TIMEOUT=1200
 
 **改了 `.env` 不生效** — `docker compose up -d --force-recreate`。
 
+**Steam 登录页打不开 / 点登录没反应** — 多半是 DNS：校园网/路由器 DNS 会把 `store.steampowered.com` 解析到一个连不上的 IP（实测 2.22.114.151 超时，换 223.5.5.5 查到的 23.15.142.182 是通的）。compose 里已经给容器固定了 `dns: 223.5.5.5 / 119.29.29.29`，不用改主机 DNS。验证：`docker exec fgc-remaster curl -s -o /dev/null -w '%{http_code}\n' https://store.steampowered.com/` 返回 200 就对了。
+
 **别删 `fgc_data` 卷** — 登录态和浏览器 profile 在里面，新 profile 更容易被 Cloudflare 盯上。
 
 **dev 镜像拉不动** — 直连 `docker pull ghcr.io/p-adamiec/free-games-claimer-remaster:dev` 放它自己跑，实测 5 分钟左右能下完（2026-12-20）。实在卡死再用 `scripts/pull-ghcr-via-mirror.py`：走 `ghcr.dockerproxy.net`，镜像支持 Range 就分块、不支持就整包下载，最后打成 tar 再 `docker load`。
