@@ -27,7 +27,7 @@
 
 ```bash
 git clone https://github.com/hjtr7mymht-dot/free-games-claimer-cn.git
-cd epic-claimer-cn
+cd free-games-claimer-cn
 bash scripts/setup.sh
 ```
 
