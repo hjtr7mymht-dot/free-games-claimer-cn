@@ -1,4 +1,4 @@
-# Epic 每周免费游戏自动领取 · 中国大陆网络版
+# 多平台限免游戏自动领取 · 中国大陆版（Free Games Claimer CN）
 
 基于 [P-Adamiec/Free-Games-Claimer-Remaster](https://github.com/P-Adamiec/Free-Games-Claimer-Remaster) **v1.20（dev 预发布）**的完整修改版：上游源码、Docker 部署文件、**中国大陆网络下的 Cloudflare 等待补丁**都合在这一个仓库里，clone 下来就能跑。
 
@@ -26,7 +26,7 @@
 需要 Docker（Docker Desktop / colima / podman 都行）。
 
 ```bash
-git clone https://github.com/hjtr7mymht-dot/epic-claimer-cn.git
+git clone https://github.com/hjtr7mymht-dot/free-games-claimer-cn.git
 cd epic-claimer-cn
 bash scripts/setup.sh
 ```
@@ -39,6 +39,14 @@ bash scripts/setup.sh
 cp .env.example .env
 docker compose up -d --no-build
 ```
+
+## 控制面板（图形化）
+
+```bash
+python3 panel.py
+```
+
+浏览器打开 <http://127.0.0.1:7070>：勾选要跑的平台、看每个平台的登录状态（读容器日志 + cookie）、点「VNC 登录」直接跳到 noVNC。点「保存并重启」会改写 `.env` 里的 `STORES` 并重建容器。面板只监听 127.0.0.1，仅本机可访问，用的是 Python 标准库不用装依赖。
 
 ### 首次登录
 
