@@ -1,3 +1,7 @@
+# 基于 P-Adamiec/Free-Games-Claimer-Remaster v1.19（dev）的修改版
+# 细节与排障见 README.md。镜像版本由 .env 里的 FGC_TAG 决定（dev = v1.19d）。
+name: epic-claimer
+
 services:
   app:
     image: ghcr.io/p-adamiec/free-games-claimer-remaster:${FGC_TAG:-latest}
@@ -5,18 +9,27 @@ services:
     restart: unless-stopped
     tty: true
     stdin_open: true
+    # 注：镜像的 entrypoint 已经 exec 了 tini，这里不要再加 init: true（会双 tini 并告警）
     ports:
-      - "${NOVNC_PORT:-7080}:7080"
+      # v1.19 起容器内 noVNC 也监听 NOVNC_PORT，映射两端保持一致（v1.18 及更早只认 7080）
+      - "${NOVNC_PORT:-7080}:${NOVNC_PORT:-7080}"
     volumes:
-      - fgc_data:/fgc/data
-      # 中国网络补丁：等待 Cloudflare 挑战结束后再读取页面（见 patches/）
-      - ./src/stores:/fgc/src/stores:ro
+      - fgc_data:/fgc/data                        # 登录态 + fgc.db，别删
+      - ./src/stores:/fgc/src/stores:ro           # 本地补丁（Cloudflare 等待），版本绑定见 README
     env_file:
       - .env
+    logging:                                      # 日志滚动，避免容器日志无限长
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
-      test: pgrep python3 && curl --fail http://localhost:7080 || exit 1
-      interval: 10s
-      timeout: 5s
+      test: ["CMD-SHELL", "pgrep -f python3 >/dev/null && curl -fsS http://localhost:$${NOVNC_PORT:-7080}/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s                          # 启动/登录阶段别急着判 unhealthy
 
 volumes:
   fgc_data:
+    name: epic-claimer_fgc_data                    # 固定卷名，换目录/重新 clone 也不丢登录态
