@@ -1,8 +1,8 @@
 # Epic 每周免费游戏自动领取 · 中国大陆网络版
 
-基于 [P-Adamiec/Free-Games-Claimer-Remaster](https://github.com/P-Adamiec/Free-Games-Claimer-Remaster) **v1.19（dev 预发布）**的完整修改版：上游源码、Docker 部署文件、**中国大陆网络下的 Cloudflare 等待补丁**都合在这一个仓库里，clone 下来就能跑。
+基于 [P-Adamiec/Free-Games-Claimer-Remaster](https://github.com/P-Adamiec/Free-Games-Claimer-Remaster) **v1.20（dev 预发布）**的完整修改版：上游源码、Docker 部署文件、**中国大陆网络下的 Cloudflare 等待补丁**都合在这一个仓库里，clone 下来就能跑。
 
-上游功能：自动领取 Epic / Steam / Prime Gaming / GOG / Ubisoft 等平台的限时免费游戏，反检测 Chromium + 内置调度器 + 网页 VNC。
+上游功能：自动领取 Epic / Steam / Prime Gaming / GOG / Ubisoft / Nintendo 等平台的限时免费游戏，反检测 Chromium + 内置调度器 + 网页 VNC。
 
 ## 相对上游改了什么
 
@@ -11,14 +11,15 @@
 1. `_page_state(tries=15 → 45)`：中国 IP 下 Epic 商品页过完 Cloudflare 后渲染慢，原版等 15 秒就判「没有按钮」（日志里 `button='' flow=unknown` → `No purchase/claim button found`），放宽到 45 秒。
 2. `_open_game_page` 里打开页面后 `sleep(4)` → `sleep(6)`，给页面渲染留时间。
 
-> 上游 v1.19 本身已经会处理 Cloudflare 挑战（挑战会自己等过去，不再 15 秒判死），但「挑战过了之后页面还要渲染几秒」这点仍然需要补丁。补丁是照 **v1.19 源码**打的；换 `FGC_TAG=latest`（v1.18）时源码和补丁都要换成 v1.18 的版本。
+> 上游 v1.19+ 本身已经会处理 Cloudflare 挑战（挑战会自己等过去，不再 15 秒判死），但「挑战过了之后页面还要渲染几秒」这点仍然需要补丁。补丁是照 **v1.20 源码**打的；换 `FGC_TAG=latest`（v1.18）时源码和补丁都要换成 v1.18 的版本。
 
 部署文件（`docker-compose.yml` / `.env.example` / `scripts/setup.sh`）：
 
-- 镜像默认 `FGC_TAG=dev`（v1.19d），`NOVNC_PORT` 两端一致（v1.19 起容器内也监听该端口）
+- 镜像默认 `FGC_TAG=dev`（v1.20d），`NOVNC_PORT` 两端一致（v1.19 起容器内也监听该端口）
 - 卷名固定 `epic-claimer_fgc_data`，重建容器/换目录不丢登录态
 - 日志 json-file 滚动（10m × 3）、healthcheck 带 180s start_period、不加 `init: true`（镜像 entrypoint 已经 exec tini）
 - 默认调度每天固定两次 09:05 / 21:05（`SCHEDULER_FIXED_TIMES`，重启不漂移）；也可以改回 `SCHEDULER_HOURS=12` 间隔模式
+- `scripts/pull-ghcr-via-mirror.py`：国内 ghcr 拉不动时，走支持 Range 的镜像分块下载再 `docker load`
 
 ## 快速开始
 
@@ -41,7 +42,9 @@ docker compose up -d --no-build
 
 ### 首次登录
 
-浏览器打开 <http://localhost:7080/?autoconnect=true>，在容器里的 Chromium 里登录 Epic。登录态保存在 `fgc_data` 卷里，之后不用再登。
+默认开启上游全部 16 个平台（`STORES=steam,epic,prime,gog,microsoft,ubisoft,aliexpress,legacy,fab,unity,nintendo,itchio,fanatical,indiegala,alienware,msrewards`）。
+
+浏览器打开 <http://localhost:7080/?autoconnect=true>，在容器里的 Chromium 里挨个登录你要用的平台；登录态保存在 `fgc_data` 卷里，之后不用再登。没登录的平台会在 VNC 里等你 `VNC_LOGIN_TIMEOUT` 秒后跳过本轮，不会影响已登录的平台。想只跑某几个平台，把 `STORES` 改成对应列表（例如 `STORES=epic,steam,gog`）即可。
 
 默认不填账号密码，凭据不会明文落到 `.env`。
 
@@ -58,6 +61,8 @@ Chants of Sennaar (Android) → not available in your region on Epic, skipping
 
 2026-11-18（v1.19d + 本仓库补丁）：Contractor: The Clean Up Part II 领取成功（Get → Add to library → 回查 in library）；强制重开页面验证 Knightica（PC / Android / iOS）和 Contractor 四个页面都正确读到 `flow=owned`。
 
+2026-12-20（v1.20d + 本仓库补丁）：容器 healthy，登录态沿用，正常跑完一轮。
+
 补丁前同一环境是 0 领取。
 
 ## 配置
@@ -65,8 +70,8 @@ Chants of Sennaar (Android) → not available in your region on Epic, skipping
 全部在 `.env`，见 [.env.example](.env.example)。常用：
 
 ```
-FGC_TAG=dev            # dev = v1.19d 预发布；latest = 上游稳定版 v1.18
-STORES=epic            # 只跑 Epic；可加 steam,prime,gog,ubisoft,microsoft...
+FGC_TAG=dev            # dev = v1.20d 预发布；latest = 上游稳定版 v1.18
+STORES=steam,epic,prime,gog,microsoft,ubisoft,aliexpress,legacy,fab,unity,nintendo,itchio,fanatical,indiegala,alienware,msrewards   # 全部平台；删掉不用的即可
 SCHEDULER_HOURS=0
 SCHEDULER_FIXED_TIMES=09:05,21:05
 TZ=Asia/Shanghai
@@ -90,14 +95,14 @@ VNC_LOGIN_TIMEOUT=1200
 
 **别删 `fgc_data` 卷** — 登录态和浏览器 profile 在里面，新 profile 更容易被 Cloudflare 盯上。
 
-**dev 镜像拉不动** — 国内 ghcr 的 blob 走 GitHub 的签名链接经常卡死；`ghcr.nju.edu.cn` 不支持 Range。可以用支持分块的镜像代理（如 ghcr.dockerproxy.net）把镜像 tar 拉下来后 `docker load`。
+**dev 镜像拉不动** — 国内 ghcr 的 blob 走 GitHub 的签名链接经常卡死；`ghcr.nju.edu.cn` 不支持 Range。用 `scripts/pull-ghcr-via-mirror.py` 走 `ghcr.dockerproxy.net` 分块下载成 tar 再 `docker load`（`TAG` 常量按需改）。
 
 ## 目录结构
 
 ```
-src/        上游源码 v1.19（已含补丁）
+src/        上游源码 v1.20（已含补丁）
 patches/    补丁原件（供重新应用 / 查看差异）
-scripts/    setup.sh 一键部署
+scripts/    setup.sh 一键部署、pull-ghcr-via-mirror.py 镜像下载工具
 docker-compose.yml
 .env.example
 README.upstream.md   上游原始说明

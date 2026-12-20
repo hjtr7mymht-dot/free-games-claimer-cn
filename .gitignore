@@ -38,3 +38,6 @@ GEMINI.md
 # Reference dumps & temp files (TEMP_ prefix covers plan notes + reference dump)
 TEMP_*
 *.tmp
+
+# 本机部署笔记（含个人路径，不推送）
+NOTES.local.md

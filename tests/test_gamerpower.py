@@ -5,6 +5,7 @@ field, so every giveaway whose URL hid its destination landed in "unknown".
 """
 
 import asyncio
+import inspect
 import json
 import re
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from src.core.selection import reset_active_stores, set_active_stores
-from src.stores.gamerpower import (COVERED_ELSEWHERE, FAN_GIVEAWAY_JS, FAN_MARK_MAIN_JS, FAN_MARK_PAY_JS,
+from src.stores.gamerpower import (COVERED_ELSEWHERE, FAN_GIVEAWAY_JS, FAN_MAIN_FINDER, FAN_PAY_FINDER,
                                    FAN_NEWSLETTER_JS, FAN_ORDER_JS, FAN_ORDERS_JS, FAN_REVEAL_JS, FAN_UNSUBSCRIBE_JS,
                                    GamerPowerClaimer, classify_target, download_only_status, fanatical_game_id,
                                    fanatical_item_is_steam, fanatical_page, fanatical_price, fanatical_receipt_authorised,
@@ -262,10 +263,13 @@ class TestFanaticalClaimHonesty:
     def test_sign_in_is_judged_by_the_header_only(self):
         # Every giveaway lists "Create or Sign in to a Fanatical account" as a step, signed in or not (#71).
         assert "Create or Sign in to a Fanatical account" not in self.BLOCK
-        assert "if not await self._fanatical_signed_in():" in self.BLOCK
+        # The sign-in lives in _fanatical_session(), which the claim and the key look both use.
+        session = self.SOURCE.split("async def _fanatical_session", 1)[1].split("\n    async def ", 1)[0]
+        assert "if not await self._fanatical_signed_in():" in session
+        assert "if not await self._fanatical_session(url):" in self.BLOCK
 
     def test_the_claim_goes_through_the_checkout(self):
-        claim = self.BLOCK.index('FAN_MARK_MAIN_JS, "Claim button"')
+        claim = self.BLOCK.index('FAN_MAIN_FINDER, "Claim button"')
         assert self.BLOCK.index("_fanatical_finish_steps(") < claim < self.BLOCK.index("_fanatical_checkout(")
 
     def test_an_unconfirmed_claim_is_reported_as_such(self):
@@ -461,6 +465,8 @@ class TestASaleThatIsNoLongerFree:
         claimer = gp.GamerPowerClaimer.__new__(gp.GamerPowerClaimer)
         claimer.notify_games = []
         claimer.page = type("Page", (), {"get": staticmethod(_nothing)})()
+        monkeypatch.setattr(claimer, "_itch_known_ended", _no)
+        monkeypatch.setattr(claimer, "_itch_recently_download_only", _no)
         monkeypatch.setattr(claimer, "_itch_session_ready", _yes)
         monkeypatch.setattr(claimer, "_itch_owns_this", _no)
         monkeypatch.setattr(claimer, "_itch_run_claim", _not_free)
@@ -487,8 +493,9 @@ class TestIndieGalaSignInCheck:
 
     def test_one_method_decides(self):
         block = self.SOURCE.split("async def _claim_indiegala_game", 1)[1].split("\n    async def ", 1)[0]
-        assert "_ig_logged_in()" in block
-        assert "needs_login" not in block
+        sign_in = self.SOURCE.split("async def _ig_sign_in", 1)[1].split("\n    async def ", 1)[0]
+        assert "_ig_sign_in(" in block and "_ig_logged_in()" in sign_in
+        assert "needs_login" not in block + sign_in
 
     def test_the_check_reads_links_not_page_text(self):
         block = self.SOURCE.split("async def _ig_logged_in", 1)[1].split("\n    def ", 1)[0]
@@ -742,15 +749,17 @@ class TestIndieGalaSignIn:
         assert 'input[type="password"]' in IG_MARK_FIELDS_JS and "data-fgc-mail" in IG_MARK_FIELDS_JS
 
     def test_it_is_typed_like_a_person_would(self):
-        assert "send_keys(value)" in self.LOGIN
+        # Live 15.12: typed by the shared mouse-and-keys helper, which also checks the field kept it.
+        assert "_fill_field(" in self.LOGIN and "send_keys" not in self.LOGIN
         assert "setter.call" not in self.LOGIN
 
     def test_login_is_pressed_beside_the_password_not_the_first_submit_on_the_page(self):
-        from src.stores.gamerpower import IG_SUBMIT_JS
-        assert "data-fgc-pass" in IG_SUBMIT_JS and "log ?in" in IG_SUBMIT_JS
+        from src.stores.gamerpower import IG_LOGIN_BUTTON
+        assert "data-fgc-pass" in IG_LOGIN_BUTTON and "log ?in" in IG_LOGIN_BUTTON
+        assert "_click_like_a_hand(IG_LOGIN_BUTTON" in self.LOGIN and ".click()" not in IG_LOGIN_BUTTON
 
     def test_the_captcha_goes_to_you_before_login_is_pressed(self):
-        assert self.LOGIN.index("_ig_captcha_unsolved()") < self.LOGIN.index("IG_SUBMIT_JS")
+        assert self.LOGIN.index("_ig_captcha_unsolved()") < self.LOGIN.index("IG_LOGIN_BUTTON")
         assert "present_fn=self._ig_captcha_unsolved" in self.LOGIN
 
     @pytest.mark.parametrize("url,expected", [
@@ -769,6 +778,23 @@ class TestIndieGalaSignIn:
         assert "g-recaptcha-response" in IG_CAPTCHA_UNSOLVED_JS and "answer.value" in IG_CAPTCHA_UNSOLVED_JS
         assert chr(8) not in IG_CAPTCHA_UNSOLVED_JS
 
+    def test_the_captcha_is_scrolled_to_only_once(self):
+        # Live 15.12: scrolling on every look moved the picture puzzle away while it was being solved.
+        # The once-flag lives in Python, so the page gets no mark of ours.
+        from src.stores.gamerpower import IG_CAPTCHA_UNSOLVED_JS
+        assert "fgcSeen" not in IG_CAPTCHA_UNSOLVED_JS and "__SCROLL__" in IG_CAPTCHA_UNSOLVED_JS
+        login = self.SOURCE.split("async def _ig_captcha_unsolved", 1)[1].split("\n    async def ", 1)[0]
+        assert "_ig_captcha_scrolled" in login and "scrollIntoView" in login
+
+    def test_what_the_page_says_after_login_goes_to_the_log(self):
+        assert "IG_LOGIN_SAYS_JS" in self.LOGIN and "indiegala_login_after" in self.LOGIN
+
+    def test_the_notice_names_the_order_indiegala_needs(self):
+        from src.stores.gamerpower import login_help_message
+        text = login_help_message("IndieGala", False)
+        assert text.index("password first") < text.index("I'm not a robot") < text.index("LOGIN")
+        assert "password first" not in login_help_message("Fanatical", False)
+
 
 class TestIndieGalaClaim:
     """Seen live on 28.09: every signed-in page says "Search in your library", so every giveaway passed as owned."""
@@ -782,7 +808,7 @@ class TestIndieGalaClaim:
         assert '"in your library" in body_text' not in self.CLAIM
 
     def test_ownership_is_judged_after_signing_in(self):
-        assert self.CLAIM.index("_ig_logged_in()") < self.CLAIM.index("_ig_owns_this()")
+        assert self.CLAIM.index("_ig_sign_in(") < self.CLAIM.index("_ig_owns_this()")
 
     def test_a_dry_run_writes_nothing(self):
         owned = self.CLAIM.split("if await self._ig_owns_this():", 1)[1].split("return", 1)[0]
@@ -970,19 +996,40 @@ class TestFanaticalCheckout:
 
     def test_nothing_is_clicked_before_a_free_total_is_seen(self):
         gate = self.CHECKOUT.index("if not free_seen or paid:")
-        assert gate < self.CHECKOUT.index("FAN_MARK_PAY_JS") and gate < self.CHECKOUT.index("FAN_MARK_PROCEED_JS")
+        assert gate < self.CHECKOUT.index("FAN_PAY_FINDER") and gate < self.CHECKOUT.index("FAN_PROCEED_FINDER")
         assert 'return "not-free", ""' in self.CHECKOUT
         # A total that cannot be read is not free either.
         assert "if total is None:" in self.CHECKOUT
 
     def test_only_the_checkout_button_is_pressed_on_the_upsell(self):
         # The upsell page offers "4 Mystery Games" with an ADD button; only #api-button goes on.
-        assert "button#api-button" in FAN_MARK_PAY_JS and "ADD" not in FAN_MARK_PAY_JS
+        assert "button#api-button" in FAN_PAY_FINDER and "ADD" not in FAN_PAY_FINDER
+
+    @pytest.mark.parametrize("finder", ["FAN_MAIN_FINDER", "FAN_PROCEED_FINDER", "FAN_PAY_FINDER"])
+    def test_the_checkout_writes_nothing_into_the_page(self, finder):
+        # TODO 69: a data-fgc-fan mark on the button was something the page could read.
+        from src.stores import gamerpower
+        script = getattr(gamerpower, finder)
+        assert "setAttribute" not in script and "data-fgc" not in script and ".click()" not in script
+
+    def test_each_control_is_clicked_with_the_mouse(self):
+        from src.stores.gamerpower import GamerPowerClaimer
+        clicks = []
+
+        class Stub:
+            async def _click_like_a_hand(self, finder, label):
+                clicks.append((finder, label))
+                return True
+
+        assert asyncio.run(GamerPowerClaimer._fanatical_click(Stub(), FAN_PAY_FINDER, "Place Order")) is True
+        assert clicks == [(FAN_PAY_FINDER, "Fanatical: Place Order")]
+        source = inspect.getsource(GamerPowerClaimer._fanatical_click)
+        assert "page.select" not in source and ".click()" not in source
 
     def test_only_the_giveaways_own_button_is_pressed(self):
         # ProductAddToCartButton also sits on every paid add-to-cart on the page.
-        assert ".GiveawaySteps__steps__action button" in FAN_MARK_MAIN_JS
-        assert "ProductAddToCartButton" not in FAN_MARK_MAIN_JS
+        assert ".GiveawaySteps__steps__action button" in FAN_MAIN_FINDER
+        assert "ProductAddToCartButton" not in FAN_MAIN_FINDER
 
     def test_paying_needs_a_zero_total_in_the_same_read(self):
         # A later read without the total once let the pay button go on an earlier "free".
@@ -1016,9 +1063,84 @@ class TestFanaticalCheckout:
         assert outcome[0] == "receipt"
         assert clicks == [("Proceed to checkout", 1), ("Complete order", 3)]
 
+    @staticmethod
+    def _checkout(reads):
+        clicks = []
+
+        class Stub:
+            async def sleep(self, seconds):
+                pass
+
+            async def _fanatical_click(self, script, label):
+                clicks.append(label)
+                return True
+
+        stub = Stub()
+
+        class Page:
+            async def evaluate(self, script):
+                return json.dumps(reads.pop(0) if reads else {"path": "https://www.fanatical.com/en/cart"})
+
+        stub.page = Page()
+        return asyncio.run(GamerPowerClaimer._fanatical_checkout(stub, "Letter Quest")), clicks
+
+    UPSELL = "https://www.fanatical.com/en/cart?upsell=true"
+
+    def test_the_deals_page_without_a_cart_total_goes_on_by_the_header(self):
+        # Live 4.11: "Don't miss these incredible PC Steam deals" showed no cart total, the bot waited and then asked you.
+        outcome, clicks = self._checkout([
+            {"path": "https://www.fanatical.com/en/cart", "total": "€0.00", "proceed": True},
+            {"path": self.UPSELL, "total": None, "navTotal": "€0.00", "pay": "Skip and Proceed To Checkout"},
+            {"path": "https://www.fanatical.com/en/receipt?authResult=AUTHORISED"},
+        ])
+        assert outcome[0] == "receipt" and clicks == ["Proceed to checkout", "Skip and Proceed To Checkout"]
+
+    def test_a_header_that_is_not_zero_is_never_ordered(self):
+        outcome, clicks = self._checkout([
+            {"path": "https://www.fanatical.com/en/cart", "total": "€0.00", "proceed": True},
+            {"path": self.UPSELL, "total": None, "navTotal": "€4.99", "pay": "Skip and Proceed To Checkout"},
+        ])
+        assert outcome[0] == "not-free" and clicks == ["Proceed to checkout"]
+
+    def test_without_any_total_on_the_deals_page_nothing_is_ordered(self):
+        outcome, clicks = self._checkout([
+            {"path": "https://www.fanatical.com/en/cart", "total": "€0.00", "proceed": True},
+            {"path": self.UPSELL, "total": None, "navTotal": None, "pay": "Skip and Proceed To Checkout"},
+        ])
+        assert outcome[0] == "stuck" and clicks == ["Proceed to checkout"]
+
+    def test_the_header_never_decides_alone(self):
+        # Review 4.11: a deals page as the first cart read, with a paid game in the cart and a stale "€0.00" header.
+        outcome, clicks = self._checkout([
+            {"path": self.UPSELL, "total": None, "navTotal": "€0.00", "pay": "Skip and Proceed To Checkout"},
+        ])
+        assert outcome[0] == "stuck" and clicks == []
+
+    def test_an_empty_header_is_waited_out_not_taken_for_a_price(self):
+        outcome, clicks = self._checkout([
+            {"path": "https://www.fanatical.com/en/cart", "total": "€0.00", "proceed": True},
+            {"path": self.UPSELL, "total": None, "navTotal": "", "pay": "Skip and Proceed To Checkout"},
+            {"path": self.UPSELL, "total": None, "navTotal": "€0.00", "pay": "Skip and Proceed To Checkout"},
+            {"path": "https://www.fanatical.com/en/receipt?authResult=AUTHORISED"},
+        ])
+        assert outcome[0] == "receipt" and clicks == ["Proceed to checkout", "Skip and Proceed To Checkout"]
+
+    def test_the_read_and_the_click_find_the_same_button(self):
+        from src.stores.gamerpower import FAN_CHECKOUT_STATE_JS, _FAN_PAY_FIND
+        assert _FAN_PAY_FIND in FAN_CHECKOUT_STATE_JS and _FAN_PAY_FIND in FAN_PAY_FINDER
+        assert "/^skip and proceed to checkout$/i" in _FAN_PAY_FIND
+
+    def test_the_header_counts_only_on_the_deals_page(self):
+        # Any other button with the cart total gone keeps the old rule: a total in the same read.
+        outcome, clicks = self._checkout([
+            {"path": "https://www.fanatical.com/en/cart", "total": "€0.00", "proceed": True},
+            {"path": "https://www.fanatical.com/en/cart", "total": None, "navTotal": "€0.00", "pay": "Complete order"},
+        ])
+        assert outcome[0] == "stuck" and clicks == ["Proceed to checkout"]
+
     def test_a_claim_that_never_reaches_the_cart_does_not_ask_you(self):
         # A refused claim used to wait minutes and then tell you the game was in your cart.
-        assert 'if not await self._fanatical_click(FAN_MARK_MAIN_JS, "Claim button"):' in self.BLOCK
+        assert 'if not await self._fanatical_click(FAN_MAIN_FINDER, "Claim button"):' in self.BLOCK
         no_cart = self.BLOCK.split('if outcome in ("not-free", "no-cart"):', 1)[1].split("return", 1)[0]
         assert "_wait_for_vnc_login" not in no_cart
         assert self.BLOCK.index('if outcome in ("not-free", "no-cart"):') < self.BLOCK.index('if outcome == "stuck":')
@@ -1337,3 +1459,548 @@ class TestDuplicateTitles:
     def test_a_title_with_no_latin_letters_never_matches(self):
         # It normalises to nothing, and nothing used to be a fragment of every title.
         assert title_key("東方紅魔郷") == "" and title_key(None) == ""
+
+
+class TestItchBundles:
+    """GamerPower's "Free itch.io Games Bundle" failed every run: itch.io hands a free bundle out as downloads only."""
+
+    def test_a_bundle_page_is_known_by_its_number(self):
+        from src.stores.gamerpower import itch_bundle_number
+        assert itch_bundle_number("https://itch.io/b/3955/itching-for-games-3") == "3955"
+        assert itch_bundle_number("https://dev.itch.io/b/12") == "" and itch_bundle_number("https://itch.io/s/1/sale") == ""
+        assert itch_bundle_number("https://evil.example/b/3955") == ""
+
+    def test_every_bundle_gets_an_id_of_its_own(self):
+        source = (Path(__file__).resolve().parent.parent / "src" / "stores" / "gamerpower.py").read_text(encoding="utf-8")
+        assert 'game_id = f"itch.io/b/{bundle}" if bundle else (itch_game_id(url) or giveaway_url)' in source
+
+    def test_only_the_free_path_is_ever_pressed(self):
+        from src.stores.gamerpower import ITCH_CLAIM_CONTROLS, ITCH_NO_THANKS
+        # The box also holds "Pay with Card", "Pay with PayPal", "Add $5" and "Add $20"; the finder knows only this one.
+        assert ".direct_download_btn" in ITCH_NO_THANKS and "/no thanks/i" in ITCH_NO_THANKS
+        assert "checkout_btn" not in ITCH_NO_THANKS and "add_btn" not in ITCH_NO_THANKS
+        # The claim controls of the games inside are counted for the log, never clicked.
+        assert ".click(" not in ITCH_CLAIM_CONTROLS and ITCH_CLAIM_CONTROLS.strip().endswith(".length")
+
+    class _Page:
+        def __init__(self, free_path=True, end_date=""):
+            self.free_path, self.visited, self.end_date = free_path, [], end_date
+
+        async def evaluate(self, script):
+            if "init_Bundle" in script:
+                return self.end_date
+            if "direct_download_btn" in script:
+                return self.free_path
+            if script.strip().endswith(".length"):
+                return 0
+            return ""
+
+        async def get(self, url):
+            self.visited.append(url)
+
+    def _walk(self, free_path=True, button=True, end_date=""):
+        from src.stores.gamerpower import GamerPowerClaimer
+        clicks, page = [], self._Page(free_path, end_date)
+
+        async def click(finder, label):
+            clicks.append(label)
+            return button
+
+        async def nothing(*args, **kwargs):
+            return "page"
+
+        stub = type("Stub", (), {})()
+        stub.page, stub._click_like_a_hand, stub.sleep, stub._page_brief = page, click, nothing, nothing
+        walked = asyncio.run(GamerPowerClaimer._itch_claim_bundle(stub, "Free itch.io Games Bundle"))
+        return walked, clicks, page.visited
+
+    def test_the_free_path_ends_as_a_download_only(self):
+        # Live 2.11: after "No thanks" My purchases still said "You haven't purchased any bundles yet".
+        walked, clicks, visited = self._walk()
+        assert walked == "download-only" and clicks == ["Get the Bundle", "No thanks, just take me to the downloads"]
+        assert visited == []
+
+    def test_without_a_free_path_nothing_more_is_pressed(self):
+        walked, clicks, visited = self._walk(free_path=False)
+        assert walked == "not-free" and clicks == ["Get the Bundle"] and visited == []
+
+    def test_a_page_without_the_button_is_blocked(self):
+        walked, clicks, _ = self._walk(button=False)
+        assert walked == "blocked" and clicks == ["Get the Bundle"]
+
+    def test_an_ended_bundle_is_not_a_failure(self):
+        # #107: "Itching for Games 3" ended 21.11 and was reported as failed:unconfirmed on every run after.
+        walked, clicks, _ = self._walk(button=False, end_date="2026-11-21 23:00:00")
+        assert walked == "ended" and clicks == ["Get the Bundle"]
+
+    def test_a_running_bundle_without_the_button_stays_blocked(self):
+        walked, _, _ = self._walk(button=False, end_date="2999-01-01 00:00:00")
+        assert walked == "blocked"
+
+    def test_the_end_date_is_read_in_utc(self):
+        from src.stores.gamerpower import bundle_ended
+        end = "2026-11-21 23:00:00"
+        assert bundle_ended(end, datetime(2026, 11, 21, 23, 0, tzinfo=timezone.utc)) is True
+        assert bundle_ended(end, datetime(2026, 11, 21, 22, 59, tzinfo=timezone.utc)) is False
+        assert bundle_ended("", None) is False and bundle_ended("soon", None) is False and bundle_ended(None, None) is False
+
+    def test_the_end_is_read_from_the_bundle_script(self):
+        from src.stores.gamerpower import ITCH_BUNDLE_END_JS
+        # Live 7.12 on itch.io/b/3955: init_Bundle('#bundle_7368164', {"start_date":...,"end_date":"2026-11-21 23:00:00",...}).
+        assert "init_Bundle" in ITCH_BUNDLE_END_JS and '"end_date"' in ITCH_BUNDLE_END_JS
+
+    def test_an_ended_bundle_is_remembered_without_a_notification(self, monkeypatch):
+        from src.stores import gamerpower as gp
+
+        async def _yes(*_a, **_kw):
+            return True
+
+        async def _no(*_a, **_kw):
+            return False
+
+        async def _ended(_title):
+            return "ended"
+
+        remembered = []
+
+        async def _remember(game_id, title, url, status):
+            remembered.append((game_id, status))
+            return True
+
+        async def _nothing(*_a, **_kw):
+            return None
+
+        monkeypatch.setattr(gp.cfg, "dryrun", False)
+        claimer = gp.GamerPowerClaimer.__new__(gp.GamerPowerClaimer)
+        claimer.notify_games = []
+        claimer.page = type("Page", (), {"get": staticmethod(_nothing)})()
+        for name, stub in (("_itch_known_ended", _no), ("_itch_recently_download_only", _no), ("_itch_session_ready", _yes),
+                           ("_itch_owns_this", _no), ("_itch_claim_bundle", _ended),
+                           ("_remember_itchio", _remember), ("sleep", _nothing)):
+            monkeypatch.setattr(claimer, name, stub)
+        asyncio.run(claimer._claim_itchio_game({"title": "Free itch.io Games Bundle",
+                                                "final_url": "https://itch.io/b/3955/itching-for-games-3"}))
+        assert remembered == [("itch.io/b/3955", gp.ITCH_ENDED)] and claimer.notify_games == []
+
+    def test_a_bundle_is_reported_once_as_a_download_only(self, monkeypatch):
+        from src.stores import gamerpower as gp
+
+        async def _yes(*_a, **_kw):
+            return True
+
+        async def _no(*_a, **_kw):
+            return False
+
+        async def _nothing(*_a, **_kw):
+            return None
+
+        async def _download_only(_title):
+            return "download-only"
+
+        remembered, loads = [], []
+
+        async def _remember(game_id, title, url, status):
+            remembered.append((game_id, status))
+            return True
+
+        async def _get(url):
+            loads.append(url)
+
+        monkeypatch.setattr(gp.cfg, "dryrun", False)
+        claimer = gp.GamerPowerClaimer.__new__(gp.GamerPowerClaimer)
+        claimer.notify_games = []
+        claimer.page = type("Page", (), {"get": staticmethod(_get)})()
+        for name, stub in (("_itch_known_ended", _no), ("_itch_recently_download_only", _no), ("_itch_session_ready", _yes),
+                           ("_itch_owns_this", _no), ("_itch_claim_bundle", _download_only),
+                           ("_remember_itchio", _remember), ("sleep", _nothing)):
+            monkeypatch.setattr(claimer, name, stub)
+
+        url = "https://itch.io/b/3955/itching-for-games-3"
+        asyncio.run(claimer._claim_itchio_game({"title": "Free itch.io Games Bundle", "final_url": url}))
+        assert remembered == [("itch.io/b/3955", "skipped:download-only")]
+        assert claimer.notify_games[0]["status"] == gp.download_only_status(True)
+        # No second visit to look for an ownership banner a bundle never gets.
+        assert loads == [url]
+
+
+class TestKnownDownloadOnlyIsNotOpenedAgain:
+    """A download-only itch.io giveaway was opened and walked through on every run."""
+
+    @pytest.fixture
+    def db(self, monkeypatch, tmp_path):
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        from src.core.database import Base
+        from src.stores import gamerpower as gp
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'fgc.db'}")
+
+        async def create():
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+        asyncio.run(create())
+        monkeypatch.setattr(gp, "async_session", async_sessionmaker(engine, expire_on_commit=False))
+        yield gp
+        asyncio.run(engine.dispose())
+
+    @staticmethod
+    def _claimer(gp):
+        claimer = gp.GamerPowerClaimer.__new__(gp.GamerPowerClaimer)
+        claimer.user, claimer.notify_games = "GamerPower", []
+        return claimer
+
+    @staticmethod
+    def _row(gp, status, days_ago, user="GamerPower"):
+        from datetime import timedelta
+
+        from src.core.database import ClaimedGame
+
+        async def add():
+            async with gp.async_session() as session:
+                extra = {} if days_ago is None else {
+                    "page_checked": (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()}
+                session.add(ClaimedGame(store="itchio", user=user, game_id="itch.io/b/3955", title="Free itch.io Games Bundle",
+                                        url="https://itch.io/b/3955/itching-for-games-3", status=status, extra=json.dumps(extra)))
+                await session.commit()
+        asyncio.run(add())
+
+    @pytest.mark.parametrize("status,days,skipped", [
+        ("skipped:download-only", 1, True), ("skipped:download-only", 4, False), ("skipped:download-only", None, False),
+        ("failed:unconfirmed", 1, False), ("claimed", 1, False)])
+    def test_only_a_download_only_read_lately_is_left_alone(self, db, status, days, skipped):
+        self._row(db, status, days)
+        assert asyncio.run(self._claimer(db)._itch_recently_download_only("itch.io/b/3955")) is skipped
+
+    def test_another_user_s_row_does_not_count(self, db):
+        self._row(db, "skipped:download-only", 1, user="someone else")
+        assert asyncio.run(self._claimer(db)._itch_recently_download_only("itch.io/b/3955")) is False
+
+    def test_a_known_download_only_is_not_opened_at_all(self, db):
+        self._row(db, "skipped:download-only", 1)
+        claimer, loads = self._claimer(db), []
+
+        class Page:
+            async def get(self, url):
+                loads.append(url)
+        claimer.page = Page()
+        asyncio.run(claimer._claim_itchio_game({"title": "Free itch.io Games Bundle",
+                                                "final_url": "https://itch.io/b/3955/itching-for-games-3"}))
+        # Still listed as it was on the runs that opened it, which the summary hides unless asked to show it.
+        assert loads == [] and claimer.notify_games == [{"title": "Free itch.io Games Bundle (Itch.io)", "url":
+                                                         "https://itch.io/b/3955/itching-for-games-3", "status": "skipped:download-only"}]
+
+    def test_a_known_ended_bundle_is_never_opened_or_reported(self, db):
+        self._row(db, db.ITCH_ENDED, 30)
+        claimer, loads = self._claimer(db), []
+
+        class Page:
+            async def get(self, url):
+                loads.append(url)
+        claimer.page = Page()
+        asyncio.run(claimer._claim_itchio_game({"title": "Free itch.io Games Bundle",
+                                                "final_url": "https://itch.io/b/3955/itching-for-games-3"}))
+        assert loads == [] and claimer.notify_games == []
+
+    def test_every_outcome_notes_when_the_page_was_read(self, db):
+        from sqlalchemy import select
+
+        from src.core.database import ClaimedGame
+
+        claimer = self._claimer(db)
+        assert asyncio.run(claimer._remember_itchio("itch.io/b/3955", "Free itch.io Games Bundle",
+                                                    "https://itch.io/b/3955/", "skipped:download-only")) is True
+
+        async def read():
+            async with db.async_session() as session:
+                return (await session.execute(select(ClaimedGame))).scalars().first()
+        assert "page_checked" in json.loads(asyncio.run(read()).extra)
+
+
+class TestASignInThatStaysClosedNamesWhatWaits:
+    def test_a_key_is_called_a_key(self, monkeypatch):
+        from src.core import run_state
+        from src.stores.gamerpower import GamerPowerClaimer
+        claimer = GamerPowerClaimer()
+
+        async def nothing(*_a, **_kw):
+            return False
+        claimer.page = type("Page", (), {"evaluate": staticmethod(nothing)})()
+        monkeypatch.setattr(claimer, "_human_challenge_present", nothing)
+        monkeypatch.setattr(claimer, "_wait_for_vnc_login", nothing)
+        assert asyncio.run(claimer._confirm_side_login("Fanatical", nothing, item="key", count=2)) is False
+        # Review 7.11: two keys waiting were reported as one.
+        assert [(store, item, n) for (store, _why, item), n in run_state.waiting_for_you().items()] == [("fanatical", "key", 2)]
+
+
+class TestASignInWithoutCredentialsCountsWhatWaits:
+    def test_the_keys_waiting_are_counted_too(self, monkeypatch):
+        # Review 8.11: without FANATICAL_EMAIL only a debug line said a key was waiting.
+        from src.core import run_state
+        from src.stores import gamerpower as gp
+        claimer = gp.GamerPowerClaimer()
+        monkeypatch.setattr(gp.cfg, "fanatical_email", "")
+        monkeypatch.setattr(gp.cfg, "fanatical_password", "")
+
+        async def nothing(*_a, **_kw):
+            return None
+
+        async def no(*_a, **_kw):
+            return False
+
+        class Page:
+            async def evaluate(self, _js):
+                return ""
+
+            async def get(self, _url):
+                return None
+        claimer.page = Page()
+        for name, stub in (("sleep", nothing), ("_fanatical_signed_in", no), ("_wait_for_vnc_login", no),
+                           ("_no_credentials_notice", lambda *_a: "")):
+            monkeypatch.setattr(claimer, name, stub)
+        assert asyncio.run(claimer._fanatical_session(gp.FAN_HOME_URL, item="key", count=2)) is False
+        assert [(store, item, n) for (store, _why, item), n in run_state.waiting_for_you().items()] == [("fanatical", "key", 2)]
+
+
+class TestAMissingFanaticalKeyIsFetchedLater:
+    """Owner, 4.11: a key Fanatical did not show at the claim is read from Order History & Keys and goes to Steam."""
+
+    @pytest.fixture
+    def db(self, monkeypatch, tmp_path):
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        from src.core.database import Base
+        from src.stores import gamerpower as gp
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'fgc.db'}")
+
+        async def create():
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+        asyncio.run(create())
+        monkeypatch.setattr(gp, "async_session", async_sessionmaker(engine, expire_on_commit=False))
+        monkeypatch.setattr(gp.cfg, "dryrun", False)
+        yield gp
+        asyncio.run(engine.dispose())
+
+    @staticmethod
+    def _row(gp, code=None, extra="{}", status="claimed", game_id="letter-quest-grimms-journey-remastered"):
+        from src.core.database import ClaimedGame
+
+        async def add():
+            async with gp.async_session() as session:
+                session.add(ClaimedGame(store="fanatical", user="GamerPower", game_id=game_id,
+                                        title="Letter Quest: Grimm's Journey Remastered", url="", status=status,
+                                        code=code, extra=extra))
+                await session.commit()
+        asyncio.run(add())
+
+    @staticmethod
+    def _read(gp):
+        from sqlalchemy import select
+
+        from src.core.database import ClaimedGame
+
+        async def read():
+            async with gp.async_session() as session:
+                return (await session.execute(select(ClaimedGame))).scalars().first()
+        return asyncio.run(read())
+
+    def _claimer(self, gp, item=None, key="ABCDE-FGHIJ-KLMNO", signed_in=True, said="", status="COMPLETE"):
+        claimer = gp.GamerPowerClaimer.__new__(gp.GamerPowerClaimer)
+        claimer.user, claimer.notify_games, claimer.visits = "GamerPower", [], []
+        claimer._fan_reveal_said = ""
+
+        async def session(url, item="giveaway", count=1):
+            claimer.visits.append(url)
+            claimer.session_item = item
+            return signed_in
+
+        async def nothing(*_a, **_kw):
+            return None
+
+        async def get(url):
+            claimer.visits.append(url)
+
+        claimer.sleep = nothing
+        claimer.page = type("Page", (), {"get": staticmethod(get)})()
+
+        async def orders():
+            return [{"_id": "o1", "status": "COMPLETE", "items": [{"name": "Letter Quest: Grimm's Journey Remastered"}]}]
+
+        async def order_item(oid, game_id, title, ours=False):
+            return {"oid": oid, "bid": None, "status": status, "item": item or {"_id": "p1", "drm": {"steam": True}}}
+
+        async def reveal(found, title):
+            claimer.revealed = True
+            claimer._fan_reveal_said = said
+            return key
+
+        claimer._fanatical_session, claimer._fanatical_orders = session, orders
+        claimer._fanatical_order_item, claimer._fanatical_reveal_key = order_item, reveal
+        return claimer
+
+    def test_a_claim_without_its_key_is_due_and_a_keyed_one_is_not(self, db):
+        self._row(db)
+        self._row(db, code="ABCDE-FGHIJ-KLMNO", game_id="spooky-cats")
+        due = asyncio.run(self._claimer(db)._fanatical_keys_due())
+        assert [row.game_id for row in due] == ["letter-quest-grimms-journey-remastered"]
+
+    def test_the_key_from_the_orders_is_left_for_steam(self, db):
+        from src.stores.steam import is_waiting_steam_key
+        self._row(db)
+        claimer = self._claimer(db)
+        asyncio.run(claimer._fanatical_collect_keys(asyncio.run(claimer._fanatical_keys_due())))
+        row = self._read(db)
+        # The shop first, then Order History & Keys, the way a person gets there.
+        assert claimer.visits == [db.FAN_HOME_URL, db.FAN_ORDERS_URL] and row.code == "ABCDE-FGHIJ-KLMNO"
+        # A failed sign-in here is reported as a key waiting, not a giveaway.
+        assert claimer.session_item == "key"
+        assert is_waiting_steam_key(row.status, row.code, row.extra)
+
+    def test_a_key_that_still_does_not_show_is_looked_for_again_later(self, db):
+        self._row(db)
+        claimer = self._claimer(db, key="")
+        asyncio.run(claimer._fanatical_collect_keys(asyncio.run(claimer._fanatical_keys_due())))
+        assert not self._read(db).code and asyncio.run(claimer._fanatical_keys_due()) == []
+
+    def test_a_bundle_or_another_store_s_key_is_not_looked_for_again(self, db):
+        self._row(db)
+        claimer = self._claimer(db, item={"_id": "p1", "type": "bundle"})
+        asyncio.run(claimer._fanatical_collect_keys(asyncio.run(claimer._fanatical_keys_due())))
+        assert json.loads(self._read(db).extra)["key_skip"] and not self._read(db).code
+
+    def test_an_e_mailed_code_is_left_to_you_at_once(self, db):
+        # Only you can type that code; asking again would only send more mail.
+        self._row(db)
+        claimer = self._claimer(db, key="", said="email")
+        asyncio.run(claimer._fanatical_collect_keys(asyncio.run(claimer._fanatical_keys_due())))
+        assert "e-mails a code" in json.loads(self._read(db).extra)["key_skip"]
+
+    def test_a_key_that_never_shows_is_given_up_after_five_looks(self, db):
+        self._row(db, extra=json.dumps({"key_looks": 4}))
+        claimer = self._claimer(db, key="")
+        asyncio.run(claimer._fanatical_collect_keys(asyncio.run(claimer._fanatical_keys_due())))
+        extra = json.loads(self._read(db).extra)
+        assert extra["key_looks"] == 5 and "after 5 looks" in extra["key_skip"]
+
+    def test_an_unfinished_order_is_not_revealed(self, db):
+        self._row(db)
+        claimer = self._claimer(db, status="INITIALISED")
+        asyncio.run(claimer._fanatical_collect_keys(asyncio.run(claimer._fanatical_keys_due())))
+        assert not getattr(claimer, "revealed", False) and not self._read(db).code
+
+    def test_owned_rows_and_other_users_are_not_due(self, db):
+        self._row(db, status="existed")
+        self._row(db, game_id="other", status="claimed and activated")
+        assert asyncio.run(self._claimer(db)._fanatical_keys_due()) == []
+
+    def test_the_side_stores_run_even_when_gamerpower_found_nothing_new(self):
+        # Review 4.11: "if sides and routed" never reached the key look once every giveaway was done.
+        source = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
+        side = source.split("# Last: the sites with no module of their own", 1)[1][:400]
+        assert "if sides:" in side and "if sides and routed:" not in source
+
+    def test_a_dry_run_reveals_nothing(self, db, monkeypatch):
+        monkeypatch.setattr(db.cfg, "dryrun", True)
+        self._row(db)
+        claimer = self._claimer(db)
+        asyncio.run(claimer._fanatical_collect_keys(asyncio.run(claimer._fanatical_keys_due())))
+        assert claimer.visits == [] and not self._read(db).code
+
+    def test_fanatical_opens_for_a_missing_key_alone(self, monkeypatch):
+        from src.stores import gamerpower as gp
+        claimer, started, collected = gp.GamerPowerClaimer.__new__(gp.GamerPowerClaimer), [], []
+
+        async def due():
+            return ["row"]
+
+        async def start(*_a, **_kw):
+            started.append(True)
+
+        async def collect(rows):
+            collected.append(rows)
+
+        async def nothing(*_a, **_kw):
+            return None
+
+        claimer.notify_games = []
+        monkeypatch.setattr(claimer, "_fanatical_keys_due", due)
+        monkeypatch.setattr(claimer, "_side_store_selected", lambda store: store == "fanatical")
+        monkeypatch.setattr(claimer, "start_browser", start)
+        monkeypatch.setattr(claimer, "_fanatical_collect_keys", collect)
+        monkeypatch.setattr(claimer, "close_browser", nothing)
+        asyncio.run(claimer.run({}))
+        assert started == [True] and collected == [["row"]]
+
+    def test_a_fanatical_prompt_nobody_answered_skips_the_key_look(self, monkeypatch):
+        from src.core import run_state
+        from src.stores import gamerpower as gp
+        claimer, collected = gp.GamerPowerClaimer.__new__(gp.GamerPowerClaimer), []
+
+        async def due():
+            return ["row"]
+
+        async def nothing(*_a, **_kw):
+            return None
+
+        async def collect(rows):
+            collected.append(rows)
+
+        claimer.notify_games = []
+        run_state.mark_unanswered("fanatical")
+        monkeypatch.setattr(claimer, "_fanatical_keys_due", due)
+        monkeypatch.setattr(claimer, "_side_store_selected", lambda store: store == "fanatical")
+        monkeypatch.setattr(claimer, "start_browser", nothing)
+        monkeypatch.setattr(claimer, "_fanatical_collect_keys", collect)
+        monkeypatch.setattr(claimer, "close_browser", nothing)
+        asyncio.run(claimer.run({}))
+        assert collected == []
+
+
+class TestARejectedIndieGalaPassword:
+    """Live 15.12: IndieGala answered "[e1110] Invalid username or password." after the captcha was ticked."""
+
+    SAID_1512 = {"url": "/login", "form": True, "messages": [" Invalid username or password.\nOK", "OK"], "codes": []}
+
+    @pytest.mark.parametrize("says,expected", [
+        (SAID_1512, True), ({"messages": [], "codes": ["[e1110] Invalid username or password."]}, True),
+        ({"messages": ["[e030] Please answer the captcha"], "codes": []}, False), ({}, False), ("text", False), (None, False)])
+    def test_only_a_wrong_pair_counts(self, says, expected):
+        from src.stores.gamerpower import login_rejected
+        assert login_rejected(says) is expected
+
+    def test_the_same_pair_is_not_sent_again_in_the_run(self, monkeypatch):
+        import asyncio
+        from src.stores import gamerpower as gpm
+        claimer, logins = gpm.GamerPowerClaimer(), []
+        monkeypatch.setattr(gpm.cfg, "indiegala_email", "a@b.c")
+        monkeypatch.setattr(gpm.cfg, "indiegala_password", "pw")
+
+        async def signed_out():
+            return False
+
+        async def login(email, password):
+            logins.append(email)
+            claimer._ig_rejected = True
+
+        async def confirm(*args, **kwargs):
+            raise AssertionError("no hand-over after a rejected password")
+        claimer._ig_logged_in, claimer._indiegala_login, claimer._confirm_side_login = signed_out, login, confirm
+        assert asyncio.run(claimer._ig_sign_in("https://www.indiegala.com/")) is False
+        assert asyncio.run(claimer._ig_sign_in("https://www.indiegala.com/")) is False
+        assert logins == ["a@b.c"]
+
+
+def test_a_covered_login_is_tried_again():
+    # Live 15.12: right after the tick the folding captcha box covered LOGIN, and one try gave up.
+    source = Path(__file__).resolve().parent.parent.joinpath("src", "stores", "gamerpower.py").read_text(encoding="utf-8")
+    login = source.split("async def _indiegala_login", 1)[1].split("\n    async def ", 1)[0]
+    assert "for attempt in range(3):" in login and login.index("range(3)") < login.index("_click_like_a_hand(IG_LOGIN_BUTTON")
+
+
+
+def test_a_rejected_password_is_a_login_failure_in_the_summary():
+    # "failed:login" is never hidden by NOTIFY_HIDE_PATTERN nor quieted as a repeat.
+    source = Path(__file__).resolve().parent.parent.joinpath("src", "stores", "gamerpower.py").read_text(encoding="utf-8")
+    claim = source.split("async def _claim_indiegala_game", 1)[1].split("\nasync def ", 1)[0]
+    assert 'if self._ig_rejected:\n                    notify_game["status"] = "failed:login"' in claim

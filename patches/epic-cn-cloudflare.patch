@@ -1,17 +1,17 @@
 --- a/src/stores/epic.py
 +++ b/src/stores/epic.py
-@@ -1098,7 +1098,9 @@
+@@ -1156,7 +1156,9 @@
      # Claim a single game
      # ------------------------------------------------------------------
  
 -    async def _page_state(self, tries: int = 15) -> dict:
 +    # 本地补丁（中国 IP）：Epic 页面经 Cloudflare 后渲染慢，原版只等 15 秒就判“没有按钮”，
-+    # 这里放宽到 45 次 × 1 秒。上游 v1.19 的 _open_game_page 会先等挑战，但页面渲染仍需时间。
++    # 这里放宽到 45 次 × 1 秒。上游 v1.19+ 的 _open_game_page 会先等挑战，但页面渲染仍需时间。
 +    async def _page_state(self, tries: int = 45) -> dict:
          """Read the product page's main action button: {"text", "flow"}."""
          state = {"text": "", "flow": "unknown"}
          for _ in range(tries):
-@@ -1139,7 +1141,8 @@
+@@ -1197,7 +1199,8 @@
          if not (from_list and await self._click_game_tile(url)):
              logger.debug("Opening %s by its address.", url)
              await self.page.get(url)

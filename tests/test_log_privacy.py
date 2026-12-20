@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.core import redact as redaction
-from src.core.redact import RedactFilter, hide, hide_account, hide_settings, mask_account, mask_code, redact
+from src.core.redact import RedactFilter, hide, hide_account, hide_settings, mask_account, mask_code, public_host, redact
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -66,6 +66,19 @@ class TestEveryLogSiteUsesIt:
         # Epic falls back to EG_EMAIL when it shows no profile name, and these lines run for every game.
         source = (ROOT / "src" / "core" / "database.py").read_text(encoding="utf-8")
         assert source.count("mask_account(user)") == 2
+
+    def test_a_name_read_from_a_page_is_not_logged_before_the_mask(self):
+        # Prime and GOG logged the name in their sign-in checks, one line before log_signed_in() masked it.
+        for path in sorted((ROOT / "src" / "stores").glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ("debug", "info", "warning", "error")
+                        and ast.unparse(node.func.value).endswith("logger")):
+                    continue
+                args = " ".join(ast.unparse(a) for a in node.args[1:])
+                assert ".get('user')" not in args, f"{path.name}:{node.lineno}"
+        prime = (ROOT / "src" / "stores" / "prime.py").read_text(encoding="utf-8")
+        assert "self.user)" not in prime.split("async def _is_signed_in", 1)[1].split("\n    async def ", 1)[0]
 
     def test_no_call_site_was_left_behind(self):
         # Every "Logging in as" and "Signed in as" call has to go through the mask. The
@@ -187,10 +200,40 @@ class TestTheMask:
     def test_an_ntfy_topic_is_a_secret_too(self):
         assert redact("POST /freegames2026 HTTP/1.1") == "POST /*** HTTP/1.1"
 
+    @pytest.mark.parametrize("vnc_url,line,masked", [
+        ("https://vnc.example.com/?autoconnect=true", "Open https://vnc.example.com/?autoconnect=true to finish",
+         "Open https://***/?autoconnect=true to finish"),
+        ("http://93.184.216.34:7080/?autoconnect=true", "Open http://93.184.216.34:7080/?autoconnect=true now",
+         "Open http://***:7080/?autoconnect=true now"),
+        ("http://localhost:7080/?autoconnect=true", "Open http://localhost:7080/", "Open http://localhost:7080/"),
+        ("http://192.168.1.10:7080/?autoconnect=true", "Open http://192.168.1.10:7080/", "Open http://192.168.1.10:7080/"),
+        ("https://fgcuser:S3cretVnc@vnc.example.com/?autoconnect=true", "Open https://fgcuser:S3cretVnc@vnc.example.com/",
+         "Open https://***:***@***/"),
+    ])
+    def test_a_public_novnc_address_leaves_the_log_and_a_local_one_stays(self, vnc_url, line, masked):
+        hide_settings(SimpleNamespace(**vars(self.CFG), vnc_url=vnc_url))
+        assert redact(line) == masked
+
+    @pytest.mark.parametrize("host,public", [
+        ("vnc.example.com", True), ("93.184.216.34", True), ("[2606:4700::1]", True),
+        ("localhost", False), ("192.168.1.10", False), ("10.0.0.5", False), ("127.0.0.1", False),
+        ("nas", False), ("nas.local", False), ("fgc.lan", False), ("", False),
+    ])
+    def test_public_host(self, host, public):
+        assert public_host(host) is public
+
     def test_only_whole_words_and_nothing_short(self):
         hide("abcd")
         hide("ab")
         assert redact("abcd abcde xabcd ab") == "*** abcde xabcd ab"
+
+    def test_a_spent_value_can_leave_the_mask(self):
+        from src.core.redact import forget
+        hide("one-day-key-123")
+        hide("kept-secret-456")
+        forget("one-day-key-123")
+        forget("never-hidden-789")
+        assert redact("one-day-key-123 kept-secret-456") == "one-day-key-123 ***"
 
     def test_a_name_read_from_a_page_is_masked_from_then_on(self):
         # Prime takes your first name from Amazon's header, Epic and GOG your profile name.
@@ -263,3 +306,35 @@ class TestTheMask:
     def test_the_log_handler_uses_it(self):
         import main
         assert any(isinstance(f, RedactFilter) for f in main.handler.filters)
+
+
+
+class TestTheLogFile:
+    """Owner, 6.12: the log is kept in data/logs too, so it outlives a recreated container; the same mask applies."""
+
+    def test_it_carries_the_mask_and_reads_as_plain_text(self, tmp_path):
+        import main
+        handler = main.log_file_handler(tmp_path / "logs")
+        assert any(isinstance(f, RedactFilter) for f in handler.filters)
+        record = logging.LogRecord("fgc.epic", logging.INFO, __file__, 1, "🎮 [bold magenta]Found 2 games[/bold magenta] for %s",
+                                   ("p.adamiec@example.com",), None)
+        for f in handler.filters:
+            f.filter(record)
+        line = handler.format(record)
+        handler.close()
+        assert "Found 2 games for" in line and "[bold" not in line and "p.adamiec@example.com" not in line
+
+    def test_it_stays_small(self):
+        import main
+        assert main.LOG_FILE_BYTES * (main.LOG_FILE_KEEP + 1) <= 20 * 1024 * 1024
+
+    def test_a_folder_that_cannot_be_written_only_skips_the_file(self, tmp_path):
+        import main
+        blocker = tmp_path / "logs"
+        blocker.write_text("not a folder", encoding="utf-8")
+        assert main.log_file_handler(blocker) is None
+
+    def test_the_tests_never_get_it(self):
+        # Attached when the bot starts, not when main.py is imported, so test runs do not write to your data folder.
+        import main
+        assert not any(isinstance(h, main.RotatingFileHandler) for h in logging.getLogger().handlers)

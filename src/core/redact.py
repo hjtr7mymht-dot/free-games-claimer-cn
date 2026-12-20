@@ -1,10 +1,11 @@
-"""Keeps passwords, sign-in names, notification tokens and game codes out of the log, whichever library writes the line.
+"""Keeps passwords, sign-in names, notification tokens, game codes and a public noVNC address out of the log, whichever library writes the line.
 
 Notifications are yours and keep everything in full; only the log, which ends up in bug reports, is masked.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import traceback
@@ -47,14 +48,24 @@ def mask_code(code) -> str:
 
 def hide(value, shown: str = "***") -> None:
     """Never let this value reach the log again, from any library; `shown` stands in for it."""
-    global _pattern
     text = str(value or "").strip()
     # Shorter values would cut into ordinary words and numbers; three letters still covers names like Ewa.
     if len(text) < 3 or _hidden.get(text) == shown:
         return
     _hidden[text] = shown
+    _compile()
+
+
+def forget(value) -> None:
+    """Stop masking a spent value, such as a one-day key, so the mask does not grow run after run."""
+    if _hidden.pop(str(value or "").strip(), None) is not None:
+        _compile()
+
+
+def _compile() -> None:
+    global _pattern
     words = "|".join(re.escape(v) for v in sorted(_hidden, key=len, reverse=True))
-    _pattern = re.compile(rf"(?<![A-Za-z0-9])(?:{words})(?![A-Za-z0-9])")
+    _pattern = re.compile(rf"(?<![A-Za-z0-9])(?:{words})(?![A-Za-z0-9])") if words else None
 
 
 def redact(text: str) -> str:
@@ -79,6 +90,17 @@ def url_secrets(url: str) -> list:
     return [p for p in pieces if len(p) >= 6 and "." not in p and not (p.isalpha() and p.islower() and len(p) <= 8)]
 
 
+def public_host(host: str) -> bool:
+    """True when a host can be reached from the internet: localhost, private addresses and home network names cannot."""
+    host = str(host or "").strip().strip("[]").lower()
+    if not host or host == "localhost" or ("." not in host and ":" not in host):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return not host.endswith((".local", ".lan", ".home", ".internal", ".localdomain"))
+
+
 def hide_settings(cfg) -> None:
     """Hide every password, two-factor secret, sign-in name and notification token set in .env."""
     for name in dir(cfg):
@@ -95,6 +117,12 @@ def hide_settings(cfg) -> None:
     for url in [cfg.discord_webhook or ""] + str(cfg.notify_url or "").split(","):
         for piece in url_secrets(url):
             hide(piece)
+    # The noVNC link opens a browser signed in to your stores, so a public one stays out of logs attached to issues.
+    vnc = urlsplit(str(getattr(cfg, "vnc_url", "") or ""))
+    for credential in (vnc.username, vnc.password):
+        hide(credential)
+    if public_host(vnc.hostname or ""):
+        hide(vnc.hostname)
 
 
 class RedactFilter(logging.Filter):

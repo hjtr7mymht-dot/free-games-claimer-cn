@@ -1,15 +1,20 @@
 """Steam: what may be claimed on a store page."""
 
 import asyncio
+import inspect
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+import src.stores.steam as steam
+from src.core.database import Base, ClaimedGame
 from src.stores.steam import (DEMO_JS, GAMES_ONLY, KEY_OUTCOMES, REMEMBER_ME_JS, REMEMBER_ME_STATE_JS, STORE_FREE_SEARCH,
                               SteamClaimer, activation_outcome, base_game_button_js, claim_order, free_search_games,
-                              is_waiting_steam_key)
+                              is_waiting_steam_key, mark_page_checked)
 
 SOURCE = (Path(__file__).resolve().parent.parent / "src" / "stores" / "steam.py").read_text(encoding="utf-8")
 
@@ -155,6 +160,9 @@ class TestAFailedSignInStopsTheRun:
         async def _dismiss_cookie_banner(self):
             pass
 
+        async def _recently_skipped(self, kind, number):
+            return False
+
         async def _wait_for_vnc_login(self, check_fn, custom_msg=None):
             return self.vnc_answer
 
@@ -206,12 +214,123 @@ class TestAFailedSignInStopsTheRun:
     def test_the_loop_stops_once_signed_out(self):
         run = SOURCE.split("    async def run(", 1)[1].split("\n    async def ", 1)[0]
         after = run.split("if self._signed_out:", 1)[1][:500]
-        assert "len(todo) - index" in after and 'needs_you(self.store_name, left, "game")' in after and "break" in after
+        assert "len(todo) - index" in after and 'needs_you(self.store_name, left, "game", names=[g.get("title", "") for g in todo[index:]])' in after and "break" in after
 
     def test_keys_stay_queued_without_a_sign_in(self):
         keys = SOURCE.split("async def redeem_pending_keys", 1)[1].split("\n    async def ", 1)[0]
         stop = keys.index("if not await self._ensure_logged_in(URL_STORE):")
         assert stop < keys.index("return", stop) < keys.index("self._activate_key(")
+
+
+class TestOnlyYourAccountCountsAsSignedIn:
+    """#116: a page without Steam's sign-in link counted as signed in, so the noVNC wait ended after five seconds."""
+
+    class _Stub:
+        def __init__(self, answers, vnc_checks=1):
+            self.page = self
+            self.answers, self.reads, self.vnc_checks = list(answers), 0, vnc_checks
+            self.user, self.notify_games, self._signed_out = None, [], False
+
+        async def evaluate(self, script):
+            self.reads += 1
+            value = self.answers.pop(0) if self.answers else None
+            return json.dumps({"loggedIn": value, "user": "gabe" if value else ""})
+
+        async def get(self, url):
+            pass
+
+        async def sleep(self, seconds):
+            pass
+
+        async def _dismiss_cookie_banner(self):
+            pass
+
+        async def _wait_for_vnc_login(self, check_fn, custom_msg=None):
+            for _ in range(self.vnc_checks):
+                if await check_fn():
+                    return True
+            return False
+
+        def log_signed_in(self, username=None):
+            pass
+
+    @pytest.fixture(autouse=True)
+    def _no_credentials(self, monkeypatch):
+        monkeypatch.setattr(steam.cfg, "steam_username", None)
+        monkeypatch.setattr(steam.cfg, "steam_password", None)
+
+    def _sign_in(self, stub):
+        return asyncio.run(SteamClaimer._ensure_logged_in(stub, "https://store.steampowered.com/"))
+
+    def test_a_page_with_neither_mark_keeps_the_wait_going(self):
+        stub = self._Stub([None] * 20)
+        assert self._sign_in(stub) is False and stub.reads == 2 * steam.SIGN_IN_READS
+
+    def test_a_header_that_loads_late_is_read_again(self):
+        stub = self._Stub([None, None, True])
+        assert self._sign_in(stub) is True and stub.reads == 3 and stub.user == "gabe"
+
+    def test_the_sign_in_link_is_a_clear_answer(self):
+        stub = self._Stub([False, False])
+        assert self._sign_in(stub) is False and stub.reads == 2
+
+    def test_the_script_needs_your_account_to_say_signed_in(self):
+        assert "#account_pulldown" in steam.SIGN_IN_JS and "loggedIn: null" in steam.SIGN_IN_JS
+        assert "loggedIn: true, user: ''" not in steam.SIGN_IN_JS
+        # Live 7.12: the store's pages carry data-userinfo, the sign-in page has neither it nor a sign-in link in a header.
+        assert "data-userinfo" in steam.SIGN_IN_JS and "location.pathname.startsWith('/login')" in steam.SIGN_IN_JS
+
+
+class TestTheSignInForm:
+    """#116: Steam's 2026 sign-in page has no data-featuretarget="login", so the bot never found the account field."""
+
+    class _Stub:
+        def __init__(self, kept):
+            self.page, self.logger = self, steam.logger
+            self.kept, self.clicks, self.typed = list(kept), [], []
+
+        async def evaluate(self, script):
+            if script.startswith("!!"):
+                return True
+            return self.kept.pop(0) if self.kept else 0
+
+        async def sleep(self, seconds):
+            pass
+
+        async def _click_like_a_hand(self, finder, label):
+            self.clicks.append(label)
+            return True
+
+        async def _select_all(self):
+            pass
+
+        async def _type_like_a_hand(self, text):
+            self.typed.append(text)
+
+    def _fill(self, stub, value="name"):
+        return asyncio.run(SteamClaimer._fill_field(stub, steam.LOGIN_USER, value, "Steam: account name"))
+
+    def test_a_field_that_kept_the_text_is_filled_once(self):
+        stub = self._Stub([4])
+        assert self._fill(stub) is True and stub.typed == ["name"]
+
+    def test_a_field_that_lost_the_text_is_typed_again(self):
+        stub = self._Stub([0, 4])
+        assert self._fill(stub) is True and stub.typed == ["name", "name"]
+
+    def test_a_field_that_never_keeps_it_fails(self):
+        stub = self._Stub([0, 0])
+        assert self._fill(stub) is False and len(stub.typed) == 2
+
+    def test_both_page_versions_are_found(self):
+        for selector in (steam.LOGIN_USER, steam.LOGIN_PASSWORD, steam.LOGIN_SUBMIT):
+            assert 'div[data-featuretarget="login"]' in selector and 'form:has(input[type="password"])' in selector
+
+    def test_the_sign_in_types_with_the_keyboard(self):
+        login = SOURCE.split("async def _do_login", 1)[1].split("\n    async def _handle_steam_guard", 1)[0]
+        assert "send_keys" not in login and ".click()" not in login and "_fill_field" in login
+        fill = inspect.getsource(SteamClaimer._fill_field)
+        assert "_type_like_a_hand" in fill and "_click_like_a_hand" in fill and "send_keys" not in fill
 
 
 class TestActivatingKeysOnSteam:
@@ -433,3 +552,114 @@ class TestOnlyRealGiveaways:
     def test_without_steam_dlc_a_dlc_page_is_left_alone_first(self):
         guard = self.CLAIM.index("if not cfg.steam_claim_dlc and")
         assert guard < self.CLAIM.index("price_check_raw = await") < self.CLAIM.index("await self._ensure_base_game(")
+
+
+class TestKnownSkipsAreNotOpenedAgain:
+    """A paid GamerPower find and a DLC without its base game were opened on every run (log, 2026-10-23/24)."""
+
+    CLAIM = SOURCE.split("async def _claim_game", 1)[1].split("\n    async def ", 1)[0]
+
+    @pytest.fixture
+    def db(self, monkeypatch, tmp_path):
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'fgc.db'}")
+        asyncio.run(self._create(engine))
+        monkeypatch.setattr(steam, "async_session", async_sessionmaker(engine, expire_on_commit=False))
+        monkeypatch.setattr(steam.cfg, "steam_username", "player")
+        yield engine
+        asyncio.run(engine.dispose())
+
+    @staticmethod
+    async def _create(engine):
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+    URL = "https://store.steampowered.com/app/4114140/Gear_Club/"
+
+    @staticmethod
+    def _row(status, checked_hours_ago, url=URL):
+        async def add():
+            async with steam.async_session() as session:
+                extra = {} if checked_hours_ago is None else {
+                    "page_checked": (datetime.now(timezone.utc) - timedelta(hours=checked_hours_ago)).isoformat()}
+                session.add(ClaimedGame(store="steam", user="player", game_id="4114140", title="Gear.Club Signature Pack",
+                                        url=url, status=status, extra=json.dumps(extra)))
+                await session.commit()
+        asyncio.run(add())
+
+    @staticmethod
+    def _skipped(kind="app", claimer=None):
+        return asyncio.run((claimer or SteamClaimer())._recently_skipped(kind, "4114140"))
+
+    # 19 hours: a twice-daily run a day later reads a few seconds under 24, so the limit sits well below it.
+    @pytest.mark.parametrize("status,hours,skipped", [
+        ("skipped:paid", 2, True), ("failed:missing_base", 19, True),
+        ("skipped:paid", 21, False), ("failed:missing_base", 30, False),
+        ("skipped:paid", None, False), ("failed", 2, False), ("claimed", 2, False)])
+    def test_only_a_known_skip_read_lately_is_left_alone(self, db, status, hours, skipped):
+        self._row(status, hours)
+        assert self._skipped() is skipped
+
+    def test_another_account_s_row_does_not_count(self, db, monkeypatch):
+        self._row("skipped:paid", 2)
+        monkeypatch.setattr(steam.cfg, "steam_username", "someone else")
+        assert self._skipped() is False
+
+    def test_a_package_with_the_same_number_is_another_page(self, db):
+        self._row("skipped:paid", 2)
+        assert self._skipped("sub") is False
+
+    def test_a_paid_page_steam_s_search_lists_free_now_is_opened(self, db):
+        # GamerPower can list a giveaway hours before it starts; Steam's own search shows when it has.
+        self._row("skipped:paid", 2)
+        claimer = SteamClaimer()
+        claimer._free_in_search = frozenset({("app", "4114140")})
+        assert self._skipped(claimer=claimer) is False
+
+    def test_the_search_says_nothing_about_a_missing_base_game(self, db):
+        self._row("failed:missing_base", 2)
+        claimer = SteamClaimer()
+        claimer._free_in_search = frozenset({("app", "4114140")})
+        assert self._skipped(claimer=claimer) is True
+
+    def test_a_known_skip_is_not_opened_at_all(self, db):
+        self._row("skipped:paid", 2)
+        claimer, loads = SteamClaimer(), []
+
+        class Page:
+            async def get(self, url):
+                loads.append(url)
+        claimer.page = Page()
+        asyncio.run(claimer._claim_game({"title": "Gear.Club", "source": "gamerpower",
+                                         "url": "https://store.steampowered.com/app/4114140/Gear_Club/"}))
+        assert loads == [] and claimer.notify_games == []
+
+    def test_the_check_comes_before_the_page_is_opened(self):
+        assert self.CLAIM.index("await self._recently_skipped(") < self.CLAIM.index("await self.page.get(url)")
+
+    def test_a_paid_page_is_remembered_outside_a_dry_run(self):
+        paid = self.CLAIM.split('notify_game["status"] = "skipped:paid"', 1)[1].split("return", 1)[0]
+        assert "if not cfg.dryrun:" in paid and 'status="skipped:paid"' in paid and "mark_page_checked(obj)" in paid
+        # A package sharing a game's number must not overwrite the row of a game you have.
+        assert 'obj.status == "existed" or obj.status.startswith("claimed")' in paid
+
+    def test_the_search_s_free_pages_are_kept_for_the_check(self):
+        run = SOURCE.split("async def run(", 1)[1].split("\n    async def ", 1)[0]
+        assert run.index("self._free_in_search = ") < run.index("await self._claim_game(game)")
+        assert "logger.warning" not in self.CLAIM.split("hasPaidBlock\")", 1)[1].split("return", 1)[0]
+
+    def test_a_dlc_without_its_base_game_notes_when_it_was_read(self):
+        missing = self.CLAIM.split("track_missing_base(obj, remember=not cfg.dryrun)", 1)[1].split("await session.commit()", 1)[0]
+        assert "if not cfg.dryrun:" in missing and "mark_page_checked(obj)" in missing
+
+    def test_the_date_goes_into_the_row_s_extra(self):
+        row = ClaimedGame(store="steam", user="player", game_id="1", title="x", extra=json.dumps({"missing_base_reported": "a"}))
+        mark_page_checked(row, now=datetime(2026, 10, 28, tzinfo=timezone.utc))
+        assert json.loads(row.extra) == {"missing_base_reported": "a", "page_checked": "2026-10-28T00:00:00+00:00"}
+
+
+class TestAClaimStaysAClaim:
+    def test_a_game_the_bot_claimed_is_not_turned_into_existed(self):
+        # Review 8.11: Epic, Fab and Unity keep "claimed" when a later run finds the game owned; Steam overwrote it.
+        source = (Path(__file__).resolve().parent.parent / "src" / "stores" / "steam.py").read_text(encoding="utf-8")
+        owned = source.split("if owned.get(\"owned\"):", 1)[1].split("return", 1)[0]
+        assert 'if not obj.status.startswith("claimed"):' in owned and owned.count('obj.status = "existed"') == 1
