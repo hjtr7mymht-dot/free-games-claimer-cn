@@ -1,24 +1,30 @@
 # 来源与版权
 
-本仓库是部署配置与补丁，不是上游项目的分支。
+本仓库是 **Free Games Claimer Remaster 的修改版**（衍生作品），包含上游完整源码（`src/`、`main.py`、`tests/`、`Dockerfile` 等），并在其上做了中国大陆网络适配。
 
 上游：
 
 - 项目：Free Games Claimer Remaster
 - 作者：Paweł Adamiec (P-Adamiec)
 - 地址：https://github.com/P-Adamiec/Free-Games-Claimer-Remaster
-- 版本基线：v1.18
+- 基线版本：v1.18（main，2026-11）
 - 许可：GNU Affero General Public License v3.0
+- 上游原始说明保留在 `README.upstream.md`
 
 上游自身受 vogler/free-games-claimer 启发：
 
 - https://github.com/vogler/free-games-claimer
 - 许可：AGPL-3.0
 
-本仓库内容：
+## 本仓库的修改（2026-11-07）
 
-- `patches/epic-cn-cloudflare.patch`：针对中国大陆网络下 Cloudflare Turnstile 导致页面渲染延迟的适配补丁
-- `docker-compose.yml`、`.env.example`、`scripts/setup.sh`：部署文件
-- `README.md`：说明文档
+1. `src/stores/epic.py`
+   - `_page_state` 等待 15 秒 → 45 秒，等待期间检测 Cloudflare 挑战并等其通过
+   - `_open_game_page` 打开页面后等待 4 秒 → 7 秒
+   - 区服不可用判断从 `<h1>` 改为整页可见文本
+   - 改动原件见 `patches/epic-cn-cloudflare.patch`
+2. 新增 `docker-compose.yml`、`.env.example`、`scripts/setup.sh`（国内镜像源、补丁挂载、VNC 端口等默认值）
+3. 新增中文 `README.md`、本 `NOTICE.md`，上游 README 改名 `README.upstream.md`
+4. 移除了上游 `.github/` 目录（CI 工作流、issue 模板）
 
-以上内容同样以 AGPL-3.0 发布（见 LICENSE）。运行本方案时，Docker 镜像与容器内的上游代码仍由上游项目提供并适用其许可。
+依据 AGPL-3.0，本修改版同样以 AGPL-3.0 发布（见 `LICENSE`），完整对应源码随本仓库提供。

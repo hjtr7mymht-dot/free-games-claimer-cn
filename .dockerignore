@@ -1,0 +1,24 @@
+__pycache__/
+*.pyc
+data/
+.env
+.venv/
+.git/
+*.md
+# ...except the README: tests/test_docs_env.py checks the config table against it.
+!README.md
+
+# VCS & tooling (not needed in the image)
+.gitignore
+.dockerignore
+.github/
+.vscode/
+.idea/
+.claude/
+.gemini/
+.cursor/
+
+# Reference dumps, temp, logs (TEMP_ covers TEMP_ORIGINAL_PROJECT/, ~60 MB)
+TEMP_*
+debug_*
+*.log
