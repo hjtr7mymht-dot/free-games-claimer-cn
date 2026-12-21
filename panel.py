@@ -178,6 +178,92 @@ def login_state(key: str, need_login: bool, cookies: dict, logs: dict) -> tuple[
     return "login", "有浏览记录"
 
 
+# ---------- 下次领取倒计时 / 领取历史 ----------
+
+_HIST_SCRIPT = r"""
+import sqlite3, json
+c = sqlite3.connect("file:/fgc/data/fgc.db?mode=ro", uri=True)
+rows = list(c.execute(
+    "select store, title, url, status, updated_at from claimed_games "
+    "order by updated_at desc limit 500"))
+print(json.dumps([{"store": s, "title": t, "url": u, "status": st, "at": ts} for s, t, u, st, ts in rows]))
+"""
+
+
+def status_of(s: str) -> tuple[str, str, str]:
+    """DB status → (中文标签, css class, 过滤类别)"""
+    s = s or ""
+    if s == "claimed":
+        return "已领取", "ok", "claimed"
+    if s == "existed":
+        return "已在库", "muted", "existed"
+    if s.startswith("failed"):
+        return "失败", "bad", "failed"
+    if s.startswith("skipped"):
+        return "跳过", "warn", "skipped"
+    if s == "not_steam":
+        return "跳过", "muted", "skipped"
+    return s or "—", "muted", "other"
+
+
+def history_rows() -> list[dict]:
+    rc, out, _ = run(["docker", "exec", CONTAINER, "python3", "-c", _HIST_SCRIPT], timeout=30)
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        return json.loads(out.strip().splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def local_time(ts: str) -> str:
+    """DB 里是 UTC 的 'YYYY-MM-DD HH:MM:SS'，转成北京时间显示。"""
+    from datetime import datetime, timedelta
+    try:
+        d = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=8)
+        return d.strftime("%m-%d %H:%M")
+    except Exception:  # noqa: BLE001
+        return (ts or "")[:16]
+
+
+def next_run_info(env: dict) -> tuple[str, str]:
+    """下次自动跑的时间：返回 (显示文本 '12-22 09:05', ISO 时间)。"""
+    from datetime import datetime, timedelta
+    try:
+        from zoneinfo import ZoneInfo
+    except Exception:  # noqa: BLE001
+        ZoneInfo = None  # type: ignore
+    tzname = env.get("SCHEDULER_TIMEZONE") or env.get("TZ") or "Asia/Shanghai"
+    try:
+        tz = ZoneInfo(tzname) if ZoneInfo else None
+    except Exception:  # noqa: BLE001
+        tz = None
+    now = datetime.now(tz) if tz else datetime.now()
+    times = [t.strip() for t in (env.get("SCHEDULER_FIXED_TIMES") or "").split(",") if t.strip()]
+    cands = []
+    for t in times:
+        hh, _, mm = t.partition(":")
+        try:
+            hh, mm = int(hh), int(mm or 0)
+        except ValueError:
+            continue
+        for d in (0, 1):
+            dt = (now + timedelta(days=d)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if dt > now:
+                cands.append(dt)
+                break
+    if not cands:
+        try:
+            hours = float(env.get("SCHEDULER_HOURS") or 0)
+        except ValueError:
+            hours = 0
+        if hours <= 0:
+            return "未设调度", ""
+        cands = [now + timedelta(hours=hours)]
+    nxt = min(cands)
+    return nxt.strftime("%m-%d %H:%M"), nxt.isoformat()
+
+
 CSS = """
 :root{color-scheme:dark}
 *{box-sizing:border-box}
@@ -210,6 +296,20 @@ button:hover{background:#3f6bf0}
 .msg.err{background:#3a2020;color:#f87171}
 .foot{margin-top:34px;color:#6b7386;font-size:12px}
 code{background:#1c2030;padding:1px 6px;border-radius:5px;font-size:12px}
+h2{font-size:17px;margin:36px 0 10px}
+.dim{color:#7c849a}
+.hist{display:flex;flex-direction:column;gap:6px}
+.row{display:grid;grid-template-columns:78px 82px 1fr auto;gap:10px;align-items:center;background:#161923;border:1px solid #232838;border-radius:9px;padding:8px 12px;font-size:13px}
+.row a{color:#cfd6e6;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row a:hover{text-decoration:underline;color:#8fb0ff}
+.st{font-size:11px;border-radius:6px;padding:1px 8px;white-space:nowrap}
+.st.ok{background:#143a2a;color:#4ade80}
+.st.muted{background:#262b3a;color:#9aa3b8}
+.st.bad{background:#3a2020;color:#f87171}
+.st.warn{background:#3a3320;color:#fbbf24}
+.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.fbtn{background:#191c26;border:1px solid #262b3a;color:#9aa3b8;font-size:12px;font-weight:400;padding:5px 13px;border-radius:16px;cursor:pointer}
+.fbtn.on{background:#1c2f45;border-color:#4f7cff;color:#cfe0ff}
 """
 
 
@@ -220,6 +320,8 @@ def render(msg: str = "", err: bool = False) -> bytes:
     logs = log_states()
     port = env.get("NOVNC_PORT", "7080")
     vnc = f"http://localhost:{port}/?autoconnect=true"
+    nxt_txt, nxt_iso = next_run_info(env)
+    history = history_rows()
 
     cards = []
     for key, name, desc, need in STORES:
@@ -233,6 +335,28 @@ def render(msg: str = "", err: bool = False) -> bytes:
             f'<div class="desc">{html.escape(desc)}</div></div>{vnc_link}</label>'
         )
 
+    counts = {"claimed": 0, "existed": 0, "failed": 0, "skipped": 0}
+    rows_html = []
+    for r in history:
+        label, cls, cat = status_of(r.get("status"))
+        counts[cat] = counts.get(cat, 0) + 1
+        url = r.get("url") or ""
+        title = html.escape(r.get("title") or "")
+        if url.startswith("http") and "chromewebdata" not in url:
+            title_html = f'<a href="{html.escape(url)}" target="_blank" rel="noopener" title="{title}">{title}</a>'
+        else:
+            title_html = f'<span title="{title}">{title}</span>'
+        rows_html.append(
+            f'<div class="row" data-cat="{cat}"><span class="dim">{local_time(r.get("at"))}</span>'
+            f'<span class="dim">{html.escape(r.get("store") or "")}</span>{title_html}'
+            f'<span class="st {cls}">{label}</span></div>'
+        )
+    if not rows_html:
+        rows_html.append('<div class="row" data-cat="other"><span class="dim">还没有记录</span></div>')
+
+    cd_pill = (f'<div class="pill">下次自动领取：<b id="countdown" data-at="{nxt_iso}" data-label="{nxt_txt}">{nxt_txt}</b></div>'
+               if nxt_iso else '<div class="pill">调度：<b>未设置</b></div>')
+
     message = f'<div class="msg {"err" if err else "ok"}">{html.escape(msg)}</div>' if msg else ""
     status = container_status()
     body = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -245,6 +369,7 @@ def render(msg: str = "", err: bool = False) -> bytes:
 <div class="bar">
   <div class="pill">容器：<b>{html.escape(status)}</b></div>
   <div class="pill">已选：<b>{len(cur)}</b> 个平台</div>
+  {cd_pill}
   <div class="pill"><a href="{vnc}" target="_blank" rel="noopener" style="color:#7aa2ff">打开 VNC 画面</a></div>
 </div>
 <form method="post" action="/save" id="f">
@@ -252,12 +377,42 @@ def render(msg: str = "", err: bool = False) -> bytes:
 <div class="actions"><button type="submit">保存并重启</button>
 <span class="sub" style="margin:0">保存会写 <code>.env</code> 并重建容器（~10 秒）</span></div>
 </form>
+<h2>领取记录 <span class="dim" style="font-weight:400;font-size:12px">共 {len(history)} 条 · 已领取 {counts['claimed']} · 已在库 {counts['existed']} · 失败 {counts['failed']} · 跳过 {counts['skipped']}</span></h2>
+<div class="filters">
+<button type="button" class="fbtn on" data-f="all">全部</button>
+<button type="button" class="fbtn" data-f="claimed">已领取 {counts['claimed']}</button>
+<button type="button" class="fbtn" data-f="existed">已在库 {counts['existed']}</button>
+<button type="button" class="fbtn" data-f="failed">失败 {counts['failed']}</button>
+<button type="button" class="fbtn" data-f="skipped">跳过 {counts['skipped']}</button>
+</div>
+<div class="hist" id="hist">{''.join(rows_html)}</div>
 <div class="foot">面板只监听 127.0.0.1，仅本机可访问 · 登录态存在 docker 卷 <code>epic-claimer_fgc_data</code> 里，重启不会丢</div>
 </div>
 <script>
 document.querySelectorAll('.card input').forEach(function(cb){{
   cb.addEventListener('change', function(){{ cb.closest('.card').classList.toggle('on', cb.checked); }});
 }});
+document.querySelectorAll('.fbtn').forEach(function(b){{
+  b.addEventListener('click', function(){{
+    document.querySelectorAll('.fbtn').forEach(function(x){{ x.classList.remove('on'); }});
+    b.classList.add('on');
+    var f = b.getAttribute('data-f');
+    document.querySelectorAll('#hist .row').forEach(function(r){{
+      r.style.display = (f === 'all' || r.getAttribute('data-cat') === f) ? '' : 'none';
+    }});
+  }});
+}});
+function tick(){{
+  var el = document.getElementById('countdown'); if (!el) return;
+  var at = el.getAttribute('data-at'); if (!at) return;
+  var left = new Date(at).getTime() - Date.now();
+  if (left <= 0) {{ el.textContent = '马上开始…'; return; }}
+  var d = Math.floor(left / 86400000), h = Math.floor(left / 3600000) % 24,
+      m = Math.floor(left / 60000) % 60, s = Math.floor(left / 1000) % 60;
+  el.textContent = (d ? d + ' 天 ' : '') + h + ':' + ('0' + m).slice(-2) + ':' + ('0' + s).slice(-2)
+    + '（' + (el.getAttribute('data-label') || '') + '）';
+}}
+tick(); setInterval(tick, 1000);
 </script></body></html>"""
     return body.encode("utf-8")
 
