@@ -126,3 +126,7 @@ Epic 对「领取免费游戏」强制了人机校验，早期只调 GraphQL 接
 ## 许可
 
 AGPL-3.0，与上游一致。本仓库包含上游完整源码并做了修改，修改点见上；版权与来源见 [NOTICE.md](NOTICE.md) 和 `LICENSE`。
+
+---
+
+作者：[Myth Zx](https://hjtr7mymht-dot.github.io/) · 项目地址：https://github.com/hjtr7mymht-dot/free-games-claimer-cn
